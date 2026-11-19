@@ -1,0 +1,5 @@
+numpy
+scipy
+torch
+orekit-jpype==12.2.0
+jpype1
