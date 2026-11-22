@@ -21,8 +21,9 @@ Controller:  u(x) = u_max * tanh((u_LQR(x) + pi0(x)) / u_max)
 
 Units: CWH frame, nondimensional, mean motion n = 1 (one orbit = 2*pi).
 
-BLACK BOXES: orbitzoo_step, lqr_controller, doa_volume, zubov_residual and
-lyapunov_anchor_P are NOT implemented (they raise NotImplementedError). Fill them in before running.
+BLACK BOXES: orbitzoo_step, lqr_controller, doa_volume and lyapunov_anchor_P
+are NOT implemented (they raise NotImplementedError). Fill them in before running.
+zubov_residual is the residual of Zubov's equation (Koike & Qian 2026, eq. 4).
 """
 import argparse
 import time
@@ -79,16 +80,26 @@ def doa_volume(W_fn, policy, c=0.9, half_width=3.0):
 
 
 def zubov_residual(W_net, x, f, qz, create_graph):
-    """[BLACK BOX] Zubov PDE residual at collocation points.
+    """Zubov PDE residual at collocation points.
 
-    R(x) = grad W(x) . f_cl(x) + Psi(x) (1 - W(x)) sqrt(1 + |f_cl(x)|^2),
-    Psi(x) = x^T Qz x with Qz = qz * I.
+    Koike & Qian (2026), Theorem 3.3, equation (4):
+
+        grad W(x) · f(x) = -Psi(x) (1 - W(x)),
+        Psi(x) = x^T Q x,  Q = qz * I.
+
+    The residual is that PDE rearranged, their equation (8) with the network
+    W in place of the quadratic truncation x^T P x:
+
+        R(x) = grad W(x) · f(x) + Psi(x) (1 - W(x)).
+
+    For W(x) = x^T P x with P symmetric this is exactly
+        R = f^T P x + x^T P f + x^T Q x - (x^T Q x)(x^T P x).
 
     Input
       W_net        : ZubovNet, x (N,6) -> W (N,)
       x            : (N,6) collocation points
       f            : (N,6) closed-loop velocities f_cl(x), treated as constants
-      qz           : float, Qz = qz * I
+      qz           : float, Q = qz * I
       create_graph : bool. True when the inner loop trains W on R^2: the
                      returned R must then be differentiable w.r.t. W_net's
                      parameters, including through grad W (second-order
@@ -96,7 +107,18 @@ def zubov_residual(W_net, x, f, qz, create_graph):
     Output
       R : (N,) tensor, residual at each collocation point
     """
-    raise NotImplementedError("Fill in zubov_residual()")
+    # f is data, not a quantity the residual differentiates through.
+    f = f.detach()
+    with torch.enable_grad():
+        x_in = x.detach().requires_grad_(True)
+        W = W_net(x_in)
+        grad_W = torch.autograd.grad(
+            W, x_in, grad_outputs=torch.ones_like(W),
+            create_graph=create_graph, retain_graph=create_graph,
+        )[0]
+        psi = qz * (x_in * x_in).sum(dim=-1)
+        R = (grad_W * f).sum(dim=-1) + psi * (1.0 - W)
+    return R if create_graph else R.detach()
 
 
 def lyapunov_anchor_P(A_cl, qz):
