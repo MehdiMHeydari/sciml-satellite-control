@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
-"""
-evaluate_rl.py -- score PPO checkpoints (and the reference LQR) on every evaluation scenario with
-the shared metrics, plus a Monte Carlo stability-region profile and an Orekit validation pass.
+"""Evaluate PPO checkpoints and the reference LQR on all scenarios.
 
-    python evaluate_rl.py ../../runs_hifi/rl_ppo_seed*.pt --out ../../runs_hifi/rl_eval
-    python evaluate_rl.py ... --orekit 32        # also re-run the train scenario in Orekit (validation)
+    python evaluate_rl.py runs/rl_ppo_seed*.pt --orekit 32 --out runs/rl_eval
 
-Writes <out>.json, <out>.md (tables for slides / paper) and <out>_traj.png, <out>_doa.png.
-Any controller with forward(x) -> u (e.g. the trained Zubov policy) can be added to POLICIES.
+Writes <out>.md, <out>.json and two figures.
 """
 from __future__ import annotations
 
@@ -41,7 +37,7 @@ def fmt(ms, k, multi):
     m, s = ms[k]
     if math.isnan(m):
         return "n/a"
-    return f"{m:.3f} ± {s:.3f}" if multi else f"{m:.3f}"
+    return f"{m:.3f} +/- {s:.3f}" if multi else f"{m:.3f}"
 
 
 def main():
@@ -77,7 +73,7 @@ def main():
         doa[name] = {w: float(np.mean([pr[w] for pr in prof])) for w in prof[0]}
         print(f"[DOA profile] {name:8s} " + "  ".join(f"hw={w}: {v:.2f}" for w, v in doa[name].items()))
 
-    if args.orekit > 0:   # validation: same controllers, same train-box starts, Orekit physics
+    if args.orekit > 0:  # rerun train starts in Orekit
         ocfg = PlantCfg(**{**base.__dict__, "name": "orekit"})
         oplant = Plant(ocfg)
         hplant = Plant(PlantCfg(**{**base.__dict__, "random_phase": False, "advance_phase": False}))
@@ -91,11 +87,11 @@ def main():
                   f" | hifi acc {agg(rh)['acc'][0]:.3f} conv {agg(rh)['conv'][0]:.2f}", flush=True)
 
     multi = len(args.ckpts) > 1
-    lines = [f"Plant: {base.name}, x=1 <-> {base.length_unit_m/1e3:g} km, reference orbit {base.alt_km:g} km / "
-             f"{base.inc_deg:g} deg, J2={base.j2}. PPO: mean ± std over {len(args.ckpts)} seeds. "
+    lines = [f"Plant: {base.name}, x=1 is {base.length_unit_m/1e3:g} km, reference orbit {base.alt_km:g} km / "
+             f"{base.inc_deg:g} deg, J2={base.j2}. PPO: mean +/- std over {len(args.ckpts)} seeds. "
              f"Training data: {cks[0].get('train_transitions', 'n/a')} transitions, "
              f"{cks[0].get('train_wall_s', float('nan')):.0f} s CPU wall time per seed.", "",
-             "| scenario | controller | accuracy ∫|x|dt | fuel ∫|u|dt | median final err | success rate | time to converge |",
+             "| scenario | controller | accuracy int |x| dt | fuel int |u| dt | median final err | success rate | time to converge |",
              "|---|---|---|---|---|---|---|"]
     for (scen, name), r in results.items():
         ms = r["mean_std"]
@@ -110,7 +106,6 @@ def main():
                "doa_profile": {n: {str(w): v for w, v in p.items()} for n, p in doa.items()},
                "plant": base.__dict__}, open(args.out + ".json", "w"), indent=1)
 
-    # ---------------- figures
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     x0 = make_eval_sets(12, d["train_hw"], d["ood_hw"], seed=7)[0]
@@ -130,7 +125,7 @@ def main():
         nrm = tr.norm(dim=2)
         ax.plot(t, nrm.median(0).values, color=c, label=name)
         ax.fill_between(t, nrm.quantile(0.1, 0), nrm.quantile(0.9, 0), color=c, alpha=0.2)
-    ax.set_yscale("log"); ax.set_xlabel("time (nondim, 2π = 1 orbit)"); ax.set_ylabel("|x|")
+    ax.set_yscale("log"); ax.set_xlabel("time (nondim, 2*pi = 1 orbit)"); ax.set_ylabel("|x|")
     ax.set_title("state norm, train box (median, 10-90%)"); ax.legend(); ax.grid(alpha=0.3)
     fig.tight_layout(); fig.savefig(args.out + "_traj.png", dpi=150); plt.close(fig)
 

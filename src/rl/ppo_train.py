@@ -1,25 +1,11 @@
 #!/usr/bin/env python3
-"""
-ppo_train.py -- Team MAMA RL baseline (fully parametric end of the spectrum).
+"""PPO baseline for station-keeping.
 
-A PPO policy u = pi(x) trained purely from interaction with the plant, no LQR backbone and
-no Lyapunov/Zubov structure. It solves the same problem as zubov_surrogate.py so the
-numbers are directly comparable:
+Policy u = pi(x) with no LQR term. Reward is -(w_acc*|x| + c_fuel*|u|)*dt, the same
+objective as the PINN outer loop. Starts are uniform in [-train_hw, train_hw]^6.
 
-    state   x = [x,y,z,vx,vy,vz]  (CWH/Hill frame, nondimensional, n = 1)
-    action  u in [-u_max, u_max]^3 (thrust accel, zero-order hold over dt)
-    reward  r_t = -(w_acc |x_{t+1}| + c_fuel |u_t|) dt   <- same as the PINN outer loss
-    episode H = 80 steps of dt = 0.1, starts uniform in [-train_hw, train_hw]^6,
-            state clamped to +-clamp, scored on train box (hw=1) and OOD box (hw=3)
-
-The plant is any batched callable plant(x, u, dt) -> x_next (see plants.py):
-    --plant cwh     linear Clohessy-Wiltshire (fast, default for training)
-    --plant orekit  high-fidelity Orekit / OrbitZoo dynamics (slow, ~25 ms per transition)
-
-Usage
-    python ppo_train.py                         # train on CWH, ~5-10 min on CPU
-    python ppo_train.py --plant orekit --n_envs 32 --iters 200   # train in Orekit (hours)
-    python ppo_train.py --init rl_ppo.pt --plant orekit ...      # fine-tune a CWH policy in Orekit
+    python ppo_train.py --seed 0 --out runs/rl_ppo_seed0.pt
+    python ppo_train.py --plant orekit --init runs/rl_ppo_seed0.pt --n_envs 32 --iters 50
 """
 from __future__ import annotations
 
@@ -49,7 +35,7 @@ def mlp(sizes, act=nn.Tanh):
 class ActorCritic(nn.Module):
     def __init__(self, u_max, hidden=64, init_log_std=-0.5):
         super().__init__()
-        self.mu = mlp([6, hidden, hidden, hidden, 3])        # same size as the PINN pi0 net
+        self.mu = mlp([6, hidden, hidden, hidden, 3])
         self.mu[-1].weight.data.mul_(0.01); self.mu[-1].bias.data.zero_()
         self.log_std = nn.Parameter(torch.full((3,), init_log_std))
         self.v = mlp([6, hidden, hidden, 1])
@@ -62,12 +48,12 @@ class ActorCritic(nn.Module):
         return self.u_max * torch.tanh(a / self.u_max)
 
     def forward(self, x):
-        """Deterministic controller used for evaluation: u(x) = u_max tanh(mu(x)/u_max)."""
+        """Deterministic action used at eval time."""
         return self.to_u(self.mu(x.float())).to(x.dtype)
 
 
 class RLPolicy(nn.Module):
-    """Thin wrapper so other scripts can do: policy = RLPolicy.load('rl_ppo.pt'); u = policy(x)."""
+    """Load a checkpoint as a plain controller: u = RLPolicy.load(path)(x)."""
 
     def __init__(self, ac):
         super().__init__(); self.ac = ac
@@ -84,9 +70,9 @@ class RLPolicy(nn.Module):
 
 
 def collect(ac, plant, args, n_envs):
-    """One synchronous batch of episodes (all envs start together, length = horizon)."""
+    """Roll out n_envs full episodes and compute GAE."""
     x = (torch.rand(n_envs, 6) * 2 - 1) * args.train_hw
-    plant.reset(n_envs)                       # new reference-orbit context (alt, chief phase) per episode
+    plant.reset(n_envs)
     obs, acts, logps, vals, rews = [], [], [], [], []
     with torch.no_grad():
         for _ in range(args.horizon):
@@ -98,7 +84,7 @@ def collect(ac, plant, args, n_envs):
             obs.append(x); acts.append(a); logps.append(d.log_prob(a).sum(-1))
             vals.append(ac.v(x).squeeze(-1)); rews.append(r * args.reward_scale)
             x = xn
-        last_v = ac.v(x).squeeze(-1)  # episode is time-truncated, so bootstrap
+        last_v = ac.v(x).squeeze(-1)  # bootstrap at the time limit
     T = args.horizon
     vals_t, rews_t = torch.stack(vals), torch.stack(rews)
     adv = torch.zeros_like(rews_t); gae = torch.zeros(n_envs)
@@ -140,15 +126,15 @@ def main():
     a = ap.add_argument
     a("--seed", type=int, default=0)
     a("--plant", default="hifi", choices=["cwh", "hifi", "orekit"],
-      help="hifi = batched nonlinear two-body + J2 (+drag) plant, verified against Orekit (default)")
-    a("--length_unit_km", type=float, default=100.0, help="x = 1 <-> this many km")
-    a("--alt_km", type=float, default=500.0, help="nominal reference-orbit altitude")
-    a("--alt_jitter_km", type=float, default=20.0, help="training reference orbits: alt +- jitter")
+      help="cwh, hifi (two-body + J2) or orekit")
+    a("--length_unit_km", type=float, default=100.0, help="km per unit of x")
+    a("--alt_km", type=float, default=500.0, help="reference orbit altitude")
+    a("--alt_jitter_km", type=float, default=20.0, help="train on altitudes alt_km +/- jitter")
     a("--inc_deg", type=float, default=51.6)
     a("--no_j2", action="store_true")
     a("--drag", action="store_true")
     a("--orekit_data", default=os.environ.get("OREKIT_DATA", "orekit-data.zip"))
-    # task (keep identical to zubov_surrogate.py defaults)
+    # task settings, same defaults as zubov_surrogate.py
     a("--u_max", type=float, default=1.5)
     a("--dt", type=float, default=0.1)
     a("--horizon", type=int, default=80)
@@ -173,7 +159,7 @@ def main():
     a("--max_grad_norm", type=float, default=0.5)
     a("--reward_scale", type=float, default=0.1)
     a("--init_log_std", type=float, default=-0.5)
-    a("--init", default=None, help="checkpoint to start from (e.g. fine-tune a CWH policy in Orekit)")
+    a("--init", default=None, help="checkpoint to start from")
     a("--eval_every", type=int, default=25)
     a("--n_eval", type=int, default=512)
     a("--out", default="rl_ppo.pt")
@@ -193,7 +179,7 @@ def main():
 
     n_eval = args.n_eval if args.plant != "orekit" else min(args.n_eval, 64)
     x_tr, x_ood = make_eval_sets(n_eval, args.train_hw, args.ood_hw)
-    x_val, _ = make_eval_sets(n_eval, args.train_hw, args.ood_hw, seed=999)  # checkpoint selection only
+    x_val, _ = make_eval_sets(n_eval, args.train_hw, args.ood_hw, seed=999)
     ev = lambda pol, x0: evaluate(eval_plant, pol, x0, args.horizon, args.dt, args.clamp, args.conv_tol)
     lqr = SaturatedLQR(args.u_max)
     base_tr, base_ood = ev(lqr, x_tr), ev(lqr, x_ood)
@@ -211,8 +197,7 @@ def main():
         if it == 1 or it % args.eval_every == 0 or it == args.iters:
             ac.eval(); tr, ood = ev(ac, x_tr), ev(ac, x_ood); ac.train()
             row.update(eval_train=tr, eval_ood=ood)
-            # keep the best deterministic policy by objective (acc + c_fuel*fuel) on a held-out
-            # validation set, so the reported eval sets are never used for selection
+            # pick the best checkpoint on a separate validation set
             ac.eval(); va = ev(ac, x_val); ac.train()
             score = va["acc"] + args.c_fuel * va["fuel"]
             if best is None or score < best[0]:

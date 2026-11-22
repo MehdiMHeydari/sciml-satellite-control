@@ -1,25 +1,9 @@
-"""
-plants.py -- batched plants with the same signature as the PINN code's
-orbitzoo_step(x, u, dt) black box, so RL / PINN / LQR all run on identical dynamics.
+"""CWH and Orekit plants.
 
-Conventions (match PINN Code tentative version 1/zubov_surrogate.py):
-    x  : (N,6) torch tensor, relative state [x,y,z,vx,vy,vz] in the CWH/Hill frame
-         (x radial, y along-track, z orbit normal), NONDIMENSIONAL with mean motion n = 1
-    u  : (N,3) torch tensor, thrust acceleration in the same frame, nondimensional,
-         held constant over dt (zero-order hold)
-    dt : float, step length (nondimensional, one orbit = 2*pi)
-
-Plants
-------
-cwh_step(x, u, dt)   : linear Clohessy-Wiltshire, RK4, fully torch / differentiable / fast.
-OrekitPlant(...)     : high-fidelity Orekit propagation (same engine + force models as
-                       OrbitZoo): chief on a circular LEO orbit, deputy = chief + relative
-                       state, both propagated numerically (Holmes-Featherstone gravity,
-                       optional drag), deputy thrust via ConstantThrustManeuver in LVLH.
-                       Not differentiable; loops over N (use for evaluation / fine-tuning).
-
-Nondimensionalisation for OrekitPlant: length unit L (m), time unit 1/n (s), so
-    position_m = L * x,  velocity_mps = L * n * v,  accel_mps2 = L * n^2 * u.
+Both take (x, u, dt) like orbitzoo_step in the PINN scripts: x is the (N, 6) relative
+state in the chief's Hill frame (radial, along-track, normal), u is the (N, 3) thrust
+acceleration held over dt. Units are nondimensional with n = 1, so one orbit is 2*pi.
+For the Orekit plant, position = L*x, velocity = L*n*v and accel = L*n^2*u.
 """
 from __future__ import annotations
 
@@ -30,9 +14,7 @@ import numpy as np
 import torch
 
 
-# ============================================================================
-# CWH (linear) plant
-# ============================================================================
+# cwh (linear) plant
 
 def cwh_AB(n: float = 1.0):
     A = np.zeros((6, 6)); A[0:3, 3:6] = np.eye(3)
@@ -49,21 +31,19 @@ def cwh_xdot(x, u):
 
 
 def cwh_step(x, u, dt):
-    """RK4 with zero-order hold on u (same convention as Surrogate.step in the PINN code)."""
+    """RK4 step with u held constant."""
     k1 = cwh_xdot(x, u); k2 = cwh_xdot(x + 0.5 * dt * k1, u)
     k3 = cwh_xdot(x + 0.5 * dt * k2, u); k4 = cwh_xdot(x + dt * k3, u)
     return x + dt / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4)
 
 
-# ============================================================================
-# Orekit (high-fidelity) plant
-# ============================================================================
+# orekit (high-fidelity) plant
 
 _OREKIT_READY = False
 
 
 def init_orekit(data_zip: str | None = None):
-    """Start the JVM and load orekit-data.zip (the file Drew shared / ships with OrbitZoo)."""
+    """Start the JVM and load orekit-data.zip."""
     global _OREKIT_READY
     if _OREKIT_READY:
         return
@@ -78,18 +58,10 @@ def init_orekit(data_zip: str | None = None):
 
 
 class OrekitPlant:
-    """Batched x_next = plant(x, u, dt) using Orekit numerical propagation.
+    """Orekit numerical propagation, looped over the batch.
 
-    Args
-        altitude_km   : chief circular-orbit altitude
-        inc_deg       : chief inclination
-        length_unit_m : L, metres per nondimensional length unit
-        gravity_deg   : Holmes-Featherstone degree/order (0 = point mass; 2+ includes J2)
-        drag          : add atmospheric drag (same coefficients for chief and deputy)
-        mass_kg       : deputy mass (thrust force = mass * accel)
-        data_zip      : path to orekit-data.zip
-    The chief always starts from the same epoch/state (time-invariant plant), so the
-    plant is a pure function of (x, u, dt) like the CWH one.
+    The chief always starts from the same state, so like the CWH plant this is a
+    function of (x, u, dt) only. gravity_deg >= 2 includes J2.
     """
 
     def __init__(self, altitude_km=500.0, inc_deg=51.6, length_unit_m=100.0,
@@ -117,7 +89,6 @@ class OrekitPlant:
                                           PositionAngleType.TRUE, self.frame, self.epoch, self.mu)
         self._chief_cache = {}
 
-    # ---------------------------------------------------------------- helpers
     def _force_models(self):
         if getattr(self, "_fm_cache", None) is None:
             self._fm_cache = self._build_force_models()
@@ -152,7 +123,7 @@ class OrekitPlant:
         integ = DormandPrince853Integrator(1e-3, 60.0, tol[0], tol[1])
         prop = NumericalPropagator(integ)
         prop.setOrbitType(OrbitType.CARTESIAN)
-        att = LofOffset(self.frame, LOFType.LVLH)  # X radial, Y along-track, Z orbit normal
+        att = LofOffset(self.frame, LOFType.LVLH)
         prop.setAttitudeProvider(att)
         for fm in self._force_models():
             prop.addForceModel(fm)
@@ -168,12 +139,12 @@ class OrekitPlant:
 
     @staticmethod
     def _lvlh(r, v):
-        """Rotation matrix with columns [radial, along-track, normal] and angular rate."""
+        """Hill frame rotation (columns radial, along-track, normal) and angular rate."""
         rh = r / np.linalg.norm(r)
         h = np.cross(r, v); hh = h / np.linalg.norm(h)
         th = np.cross(hh, rh)
         R = np.stack([rh, th, hh], axis=1)
-        w = h / np.dot(r, r)  # orbital angular velocity vector
+        w = h / np.dot(r, r)
         return R, w
 
     @staticmethod
@@ -191,7 +162,6 @@ class OrekitPlant:
             self._chief_cache[key] = self._pv(s1)
         return self._chief_cache[key]
 
-    # ---------------------------------------------------------------- main
     def rel_to_inertial(self, xi, rc, vc):
         R, w = self._lvlh(rc, vc)
         rho = self.L * xi[:3]; rhod = self.L * self.n * xi[3:]

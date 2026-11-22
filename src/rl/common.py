@@ -1,17 +1,8 @@
-"""
-common.py -- shared plant construction + evaluation so RL, PINN (Zubov) and LQR are scored identically.
+"""Plant setup and evaluation shared by the RL, PINN and LQR runs.
 
-Metrics (definitions from the team's revised proposal / zubov_surrogate.py):
-    acc      accuracy = integral |x(t)| dt over the horizon (state error)
-    fuel     integral |u(t)| dt (delta-v proxy; mass is ~constant at these thrust levels)
-    med_err  median final |x|
-    conv     fraction of starts with final |x| < conv_tol (maneuver success)
-    t_conv   mean time to first reach |x| < conv_tol (maneuver completion time; converged runs only)
-    doa      Monte Carlo stability region: convergence rate for starts sampled in growing boxes
-Scenarios (fixed seeds, identical for every controller):
-    train : |x_i| <= 1, nominal reference orbit (500 km)
-    ood   : |x_i| <= 3 (farther from the reference), nominal orbit
-    ood_orbit_low  / ood_orbit_high : train-box starts, reference orbit at 350 km (+drag) / 800 km
+Metrics: acc = int |x| dt, fuel = int |u| dt, median final error, success rate
+(final |x| < conv_tol), time to first reach conv_tol, and a Monte Carlo success-rate
+profile over growing start boxes. Eval sets use fixed seeds.
 """
 from __future__ import annotations
 
@@ -32,23 +23,22 @@ def safe_norm(v):
     return torch.sqrt((v * v).sum(-1) + 1e-12)
 
 
-# ---------------------------------------------------------------------------- plants
 @dataclass
 class PlantCfg:
-    name: str = "hifi"                 # cwh | hifi | orekit
-    length_unit_m: float = 1e5         # x = 1  <->  100 km (see README: below ~10 km CWH is ~exact)
+    name: str = "hifi"  # cwh, hifi or orekit
+    length_unit_m: float = 1e5
     alt_km: float = 500.0
-    alt_jitter_km: float = 0.0         # training distribution of reference orbits: alt +- jitter
+    alt_jitter_km: float = 0.0  # sample alt in [alt - jitter, alt + jitter]
     inc_deg: float = 51.6
     j2: bool = True
     drag: bool = False
-    random_phase: bool = True          # chief argument of latitude uniform at episode start
-    advance_phase: bool = True         # chief moves along its orbit during a rollout (False = frozen, like OrekitPlant)
+    random_phase: bool = True
+    advance_phase: bool = True
     orekit_data: str = field(default_factory=lambda: os.environ.get("OREKIT_DATA", "orekit-data.zip"))
 
 
 class Plant:
-    """Uniform wrapper: step(x, u, dt) with an internal per-sample context (alt, phase)."""
+    """Wraps the plants so they all take (x, u, dt). Keeps per-sample alt and phase for hifi."""
 
     def __init__(self, cfg: PlantCfg):
         self.cfg = cfg
@@ -78,13 +68,13 @@ class Plant:
             if self.cfg.advance_phase:
                 self.phase = self.phase + dt
             return out
-        return self.p(x.double(), u.double(), dt).to(x.dtype)     # orekit: fixed chief, alt from cfg
+        return self.p(x.double(), u.double(), dt).to(x.dtype)
 
     __call__ = step
 
 
 def scenario_plants(base: PlantCfg):
-    """Evaluation scenarios as (name, PlantCfg, half-width)."""
+    """(name, cfg, start box half-width) for each eval scenario."""
     mk = lambda **kw: PlantCfg(**{**base.__dict__, "alt_jitter_km": 0.0, **kw})
     out = [("train", mk(), DEFAULTS["train_hw"]), ("ood", mk(), DEFAULTS["ood_hw"])]
     if base.name != "cwh":
@@ -93,7 +83,6 @@ def scenario_plants(base: PlantCfg):
     return out
 
 
-# ---------------------------------------------------------------------------- evaluation
 def make_eval_sets(n=512, train_hw=1.0, ood_hw=3.0, seed=1234):
     g = torch.Generator().manual_seed(seed)
     tr = (torch.rand(n, 6, generator=g) * 2 - 1) * train_hw
@@ -131,7 +120,7 @@ def evaluate(plant, policy, x0, horizon=80, dt=0.1, clamp=50.0, conv_tol=0.1, se
 
 
 def doa_profile(plant, policy, widths=(0.5, 1.0, 1.5, 2.0, 2.5, 3.0), n=256, seed=77, **kw):
-    """Monte Carlo stability region: convergence rate vs. half-width of the start box."""
+    """Success rate for random starts in boxes of increasing size."""
     out = {}
     for i, w in enumerate(widths):
         g = torch.Generator().manual_seed(seed + i)
@@ -141,8 +130,7 @@ def doa_profile(plant, policy, widths=(0.5, 1.0, 1.5, 2.0, 2.5, 3.0), n=256, see
 
 
 class SaturatedLQR(torch.nn.Module):
-    """Reference LQR on CWH: u = u_max tanh(-Kx / u_max) (same saturation as the PINN controller).
-    Sanity reference only; the paper's analytical baseline is Drew's LQR / Miller controller."""
+    """LQR on CWH with the same tanh saturation as the PINN controller."""
 
     def __init__(self, u_max=1.5, q=1.0, r=1.0):
         super().__init__()

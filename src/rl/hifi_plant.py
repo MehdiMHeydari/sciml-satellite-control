@@ -1,28 +1,9 @@
-"""
-hifi_plant.py -- fast, batched, high-fidelity relative-motion plant in torch.
+"""Batched relative-motion plant with two-body gravity, J2 and optional drag.
 
-Same call signature as orbitzoo_step in the PINN code:  x_next = plant(x, u, dt)
-    x : (N,6) relative state [x,y,z,vx,vy,vz], LVLH/Hill frame of the chief
-        (x radial, y along-track, z orbit normal), NONDIMENSIONAL (n = 1, length unit L)
-    u : (N,3) thrust acceleration in the deputy's LVLH frame (nondimensional), zero-order hold
-    dt: nondimensional step (2*pi = one orbit)
-
-Physics (the "unknown" physics the linear CWH model leaves out):
-    * full nonlinear two-body gravity  (CWH linearises this)
-    * J2 oblateness                     (CWH ignores it)
-    * optional exponential-atmosphere drag with a deputy/chief ballistic-coefficient mismatch
-Chief and deputy are both propagated in inertial coordinates with RK4 sub-steps, then the
-deputy is expressed in the chief's LVLH frame, exactly like OrekitPlant in plants.py.
-It is verified against Orekit (verify_against_orekit) and runs ~10^5 transitions/s on CPU,
-so it can be used for RL training and for the Zubov PINN (it is also differentiable).
-
-Reference orbit ("reference trajectory") per sample:
-    alt_km  : chief circular-orbit altitude (tensor (N,) or float)
-    inc_deg : inclination
-    phase   : chief argument of latitude at the start of the step (radians, (N,) or float);
-              rollouts can advance it with `advance_phase` so J2 effects vary along the orbit.
-Nondimensionalisation uses each sample's own mean motion n(alt), so x/u keep the same meaning
-for every reference orbit.
+Propagates chief and deputy in inertial coordinates (RK4) and returns the deputy state
+in the chief's Hill frame. Same call as orbitzoo_step: plant(x, u, dt). Units are scaled
+per sample by the chief's mean motion, so x and u mean the same thing at any altitude.
+Checked against Orekit in verify_against_orekit().
 """
 from __future__ import annotations
 
@@ -52,7 +33,7 @@ def accel(r, v, j2=True, drag_bc=None):
                                r[..., 2:3] * (3 - 5 * z2)], -1)
     if drag_bc is not None:
         h = rn - RE
-        rho = 1.0e-12 * torch.exp(-(h - 500e3) / 60e3)        # ~500 km reference, 60 km scale height
+        rho = 1.0e-12 * torch.exp(-(h - 500e3) / 60e3)  # exponential atmosphere
         w = torch.tensor([0.0, 0.0, OMEGA_E], dtype=r.dtype).expand_as(r)
         vrel = v - torch.cross(w, r, dim=-1)
         a = a - 0.5 * rho * drag_bc[..., None] * vrel.norm(dim=-1, keepdim=True) * vrel
@@ -60,7 +41,7 @@ def accel(r, v, j2=True, drag_bc=None):
 
 
 def lvlh(r, v):
-    """Rotation (N,3,3) with columns [radial, along-track, normal] and angular velocity (N,3)."""
+    """Hill frame rotation (N,3,3) and angular velocity (N,3)."""
     rh = r / r.norm(dim=-1, keepdim=True)
     h = torch.cross(r, v, dim=-1)
     hh = h / h.norm(dim=-1, keepdim=True)
@@ -77,7 +58,6 @@ class HiFiPlant:
         self.j2, self.drag, self.bc_c, self.bc_d = j2, drag, bc_chief, bc_deputy
         self.substep_s, self.dtype = substep_s, dtype
 
-    # ------------------------------------------------------------------ orbit helpers
     def mean_motion(self, alt_km):
         a = RE + alt_km * 1e3
         return torch.sqrt(MU / a ** 3)
@@ -92,22 +72,21 @@ class HiFiPlant:
         v = torch.stack([-vc * torch.sin(u), vc * torch.cos(u) * torch.cos(i), vc * torch.cos(u) * torch.sin(i)], -1)
         return r, v
 
-    # ------------------------------------------------------------------ main call
     def __call__(self, x, u, dt, alt_km=None, inc_deg=None, phase=0.0):
         N = x.shape[0]
         dt_in = x.dtype
         x = x.to(self.dtype); u = u.to(self.dtype)
         alt = _as(self.alt_km if alt_km is None else alt_km, N, self.dtype)
         inc = self.inc_deg if inc_deg is None else inc_deg
-        n = self.mean_motion(alt)                                   # (N,)
+        n = self.mean_motion(alt)
         L = self.L
         rc, vc = self.chief_state(N, alt, inc, phase)
         R, w = lvlh(rc, vc)
         dr = (R @ (L * x[:, :3])[..., None])[..., 0]
         rd = rc + dr
         vd = vc + (R @ (L * n[:, None] * x[:, 3:])[..., None])[..., 0] + torch.cross(w, dr, dim=-1)
-        acc_mag = L * n[:, None] ** 2 * u                           # m/s^2 in deputy LVLH
-        T = float(dt) / n                                           # seconds per step, (N,)
+        acc_mag = L * n[:, None] ** 2 * u  # m/s^2
+        T = float(dt) / n  # seconds
         nsub = max(1, int(math.ceil(float(T.max()) / self.substep_s)))
         h = (T / nsub)[:, None]
         bc_c = torch.full((N,), self.bc_c, dtype=self.dtype) if self.drag else None
@@ -140,7 +119,7 @@ class HiFiPlant:
 
 
 def verify_against_orekit(n=16, dt=0.1, data_zip="orekit-data.zip", L=1000.0, seed=0):
-    """Verification: HiFiPlant (two-body+J2) vs Orekit (point mass + J2 via degree-2 field)."""
+    """Relative one-step error of HiFiPlant and CWH against Orekit (degree-2 gravity)."""
     from plants import OrekitPlant, cwh_step
     g = torch.Generator().manual_seed(seed)
     x = ((torch.rand(n, 6, generator=g) * 2 - 1) * 3).double()
