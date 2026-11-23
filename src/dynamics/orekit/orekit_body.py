@@ -16,7 +16,7 @@ from org.orekit.frames import Frame
 from java.util import Collections
 from java.util.stream import Stream
 
-from orbitzoo.dynamics.constants import EARTH_RADIUS, INERTIAL_FRAME, ATTITUDE, MU
+from dynamics.constants import EARTH_RADIUS, INERTIAL_FRAME, ATTITUDE, MU
 from jpype import JException
 import numpy as np
 import torch

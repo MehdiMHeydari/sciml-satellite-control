@@ -8,7 +8,7 @@ from org.orekit.utils import PVCoordinates
 
 from java.util import Date
 
-from orbitzoo.dynamics.constants import INERTIAL_FRAME, MU, EARTH_RADIUS
+from .constants import INERTIAL_FRAME, MU, EARTH_RADIUS
 
 class Dynamics:
     """

@@ -4,7 +4,7 @@ from org.orekit.forces.radiation import SolarRadiationPressure, IsotropicRadiati
 from org.orekit.models.earth.atmosphere import NRLMSISE00, data as atmosphere_data
 from org.orekit.forces.drag import IsotropicDrag, DragForce as Drag
 
-from orbitzoo.dynamics.constants import MOON_EQUATORIAL_RADIUS
+from dynamics.constants import MOON_EQUATORIAL_RADIUS
 
 # These are factory functions (not subclasses): JPype cannot extend Java classes,
 # so instead of subclassing the Orekit force models we build and return the real

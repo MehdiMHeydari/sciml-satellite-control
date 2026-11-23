@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dynamics.constants import EARTH_RADIUS, INERTIAL_FRAME, ATTITUDE, MU, EARTH_FLATTENING, ITRF
 from org.orekit.bodies import OneAxisEllipsoid
 from org.orekit.propagation import SpacecraftState, StateCovariance, StateCovarianceMatrixProvider
 from org.orekit.propagation.numerical import NumericalPropagator
@@ -22,8 +23,7 @@ from java.util import Collections
 from java.util.stream import Stream
 from java.util import Arrays
 
-from orbitzoo.dynamics.constants import EARTH_RADIUS, INERTIAL_FRAME, ATTITUDE, MU, EARTH_FLATTENING, ITRF
-from orbitzoo.dynamics.orekit.forces import ThirdBodyForce, SolarRadiationForce, DragForce
+from .forces import ThirdBodyForce, SolarRadiationForce, DragForce
 import numpy as np
 import torch
 from torch.distributions import MultivariateNormal
@@ -31,7 +31,7 @@ from scipy import integrate, linalg
 import math
 from math import radians
 import random
-from orbitzoo.dynamics.classes import Dynamics, Body
+from dynamics.classes import Dynamics, Body
 
 class OrekitDynamics(Dynamics):
 
@@ -220,13 +220,13 @@ class OrekitBody(Body):
         elements = self.initial_state_dist.sample().detach().numpy()
         elements = [float(element) for element in elements]
         coordinates = PVCoordinates(Vector3D(elements[0], elements[1], elements[2]), Vector3D(elements[3], elements[4], elements[5]))
-        return CartesianOrbit(coordinates, INERTIAL_FRAME, AbsoluteDate(), MU)
+        return CartesianOrbit(coordinates, INERTIAL_FRAME, self.initial_epoch, MU)
     
     def get_covariance_matrix(self, state = None):
         """
         Get the covariance matrix relative to a state. If no state is provided, it corresponds to the current state of the body.
         """
-        if self.current_epoch == self.initial_epoch:
+        if getattr(self, "covariance_provider", None) is None:
             return self.initial_state_dist.covariance_matrix.detach().numpy().tolist()
         if not state:
             state = self.current_state
@@ -248,24 +248,16 @@ class OrekitBody(Body):
 
     def __create_propagator__(self, covariance_matrix = None):
         "Create the body propagator."
-        if self.integrator == 'dopri':
-            tolerances = NumericalPropagator.tolerances(60.0, self.current_state.getOrbit(), self.current_state.getOrbit().getType())
-            integrator = DormandPrince853Integrator(1e-3, 500.0, tolerances[0], tolerances[1])
-            integrator.setInitialStepSize(10.0)
-        elif self.integrator == 'rk':
-            integrator = ClassicalRungeKuttaIntegrator(10.0)
-        else:
-            raise ValueError(f"The integrator that was provided ('{self.integrator}') is not supported. Available integrators are: 'dopri' (Dormand-Prince) and 'rk' (Runge-Kutta)")
+        integrator = ClassicalRungeKuttaIntegrator(5.0)
         propagator = NumericalPropagator(integrator)
         propagator.setInitialState(self.current_state)
         propagator.setMu(MU)
-        propagator.setOrbitType(self.orbit_type)
+        propagator.setOrbitType(OrbitType.CARTESIAN)
         propagator.setAttitudeProvider(ATTITUDE)
         for force in self.forces:
             propagator.addForceModel(force)
         self.propagator = propagator
-        self.covariance_provider = self.__create_covariance_provider__(covariance_matrix)
-        self.propagator.addAdditionalStateProvider(self.covariance_provider)
+        self.covariance_provider = None
 
     def __create_covariance_provider__(self, covariance_matrix = None):
         """
