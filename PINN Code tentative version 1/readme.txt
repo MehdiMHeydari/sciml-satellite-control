@@ -33,3 +33,73 @@ I can fill in more but it was so that
 
 outer loop -> updates pi0(x) model
 inner loop -> updates W(x) ( a function that is closer 0 near the refrence trajectory and closer to 1 at the edge of DOA)
+
+
+
+
+
+COMPUTATION GRAPH
+
+
+
+x_0 -> u_0 -> x_1 -> u_1 -> x_2 -> u_2 -> ... -> x_79 -> u_79 -> x_80
+
+1) we go from  x_i -> u_i using 
+
+u_i = LQR(x_i) + pi0(x_i)
+
+the code clamps the result between [-pi_max, pi_max] where pi_max is some large number
+
+u_i = pi_max * tanh( (LQR(x_i) + pi0(x_i)) / pi_max)
+
+
+pi0(x_i) itself is
+
+pi(x_i) = net(x_i) - net(0)  so we get pi(0) = 0, where net(x) is a neural network
+
+the code also clamps this between [-u_max, u_max]
+
+pi0(x_i) = net(x_i) - net(0) 
+pi0(x_i) = u_max * tanh( (net(x_i) - net(0)) / u_max)
+
+
+
+2) I think we go from u_i -> x_i using
+
+x_{i+1} = orbitzoo(x_i, u_i, dt)
+
+or we use a surrogate model
+
+x_i' = surrogate_model(x_i, u_i, dt)
+
+x_{i+1} = RK4(x_i', x_i, dt)
+
+
+
+3) 
+fuel += ||u_i|| and 
+acc += ||x_I||
+
+
+
+4)
+Loss = w_acc * acc.mean() + w_fuel * fuel.mean() + w_vol * vol(DOA)
+
+
+5) 
+Outline
+
+Fit Surrogate Model
+
+for i in range(256):
+    pick x_0 uniformly at random in [-1,1]
+    rollout x_0 -> u_0 -> x_1 -> u_1 -> x_2 -> u_2 -> ... -> x_79 -> u_79 -> x_80
+    calculate average fuel and acc
+    calculate W
+    calculate volume of DOA
+    loss = w_acc * acc.mean() + w_fuel * fuel.mean() + w_vol * vol(DOA)
+    backpropogate to update parameters of pi0
+
+    every 50 iterations -> fit new surrogate model
+
+
