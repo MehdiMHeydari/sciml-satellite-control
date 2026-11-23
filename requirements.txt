@@ -1,5 +1,6 @@
 numpy
+matplotlib
 scipy
 torch
-orekit-jpype==12.2.0
+orekit-jpype==12.2.0.0
 jpype1
