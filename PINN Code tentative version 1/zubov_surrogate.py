@@ -3,12 +3,12 @@
 zubov_surrogate.py -- Team MAMA Zubov-constrained PINN controller
 Program 1: differentiable SURROGATE of OrbitZoo, gradient-based outer loop.
 
-Standalone: imports nothing from zubov_es.py.
+Imports nothing from zubov_es.py. The plant is in orbitzoo_adapter.py.
 
 Pipeline
 --------
   1. Fit surrogate  xdot = A x + B (u + g(x,u))  (CWH backbone + MLP residual)
-     on black-box orbitzoo_step samples, then freeze it.
+     on short random-control orbitzoo_rollout samples, then freeze it.
   2. Inner loop (policy frozen): train the Zubov network W on the surrogate's
      closed-loop field f_cl(x) = xdot(x, u(x)).
   3. Outer loop (W frozen): train pi0 by backprop through RK4 rollouts of the
@@ -21,8 +21,12 @@ Controller:  u(x) = u_max * tanh((u_LQR(x) + pi0(x)) / u_max)
 
 Units: CWH frame, nondimensional, mean motion n = 1 (one orbit = 2*pi).
 
-BLACK BOXES: orbitzoo_step, lqr_controller, doa_volume and lyapunov_anchor_P
+lqr_controller is a continuous-time LQR on the CWH model (weights LQR_Q, LQR_R).
+
+BLACK BOXES: doa_volume and lyapunov_anchor_P
 are NOT implemented (they raise NotImplementedError). Fill them in before running.
+With --no_doa, doa_volume is never called: pi0 trains on tracking and fuel only,
+so W (still trained) has no influence on the policy.
 zubov_residual is the residual of Zubov's equation (Koike & Qian 2026, eq. 4).
 """
 import argparse
@@ -31,37 +35,14 @@ import time
 import numpy as np
 import torch
 import torch.nn as nn
+from scipy.linalg import solve_continuous_are
+
+from orbitzoo_adapter import orbitzoo_rollout
 
 
 # ============================================================================
 #                              BLACK-BOX HOOKS
 # ============================================================================
-
-def orbitzoo_step(x, u, dt):
-    """[BLACK BOX] One step of the real plant (OrbitZoo / Orekit).
-
-    Input
-      x  : (N,6) tensor, relative state [x,y,z,vx,vy,vz] in the CWH frame
-      u  : (N,3) tensor, Cartesian thrust in the CWH frame (held over dt)
-      dt : float, step length (nondimensional)
-    Output
-      x_next : (N,6) tensor, relative state after dt, same frame/units as x
-
-    Not assumed differentiable. Batched over N. Any frame / thrust-format
-    conversion OrbitZoo needs belongs inside this function.
-    """
-    raise NotImplementedError("Fill in orbitzoo_step()")
-
-
-def lqr_controller(x):
-    """[BLACK BOX] Nominal controller u_LQR(x).
-
-    Input  x : (N,6) tensor, relative state in the CWH frame
-    Output u_LQR : (N,3) tensor, Cartesian thrust in the CWH frame
-    Must be torch-differentiable in x (the outer loop backprops through it).
-    """
-    raise NotImplementedError("Fill in lqr_controller()")
-
 
 def doa_volume(W_fn, policy, c=0.9, half_width=3.0):
     """[BLACK BOX] Volume of the domain of attraction {x : W(x) < c}.
@@ -158,6 +139,39 @@ def safe_norm(v):
 
 
 # ============================================================================
+#                            NOMINAL CONTROLLER
+# ============================================================================
+
+# LQR cost integral of x^T Q x + u^T R u, Q = LQR_Q * I, R = LQR_R * I.
+# Placeholder weights: set them to match the project / comparison baseline.
+LQR_Q, LQR_R = 1.0, 1.0
+_LQR_K = None                      # gain, computed on first use
+
+
+def _lqr_gain():
+    global _LQR_K
+    if _LQR_K is None:
+        A, B = cwh_AB()
+        Q, R = LQR_Q * np.eye(6), LQR_R * np.eye(3)
+        P = solve_continuous_are(A, B, Q, R)
+        _LQR_K = torch.as_tensor(np.linalg.solve(R, B.T @ P), dtype=torch.float64)
+    return _LQR_K
+
+
+def lqr_controller(x):
+    """Nominal controller u_LQR(x) = -K x.
+
+    Designed on the continuous-time, unconstrained CWH model; it does not account
+    for the control hold dt or for the u_max limit applied in Policy.
+
+    Input  x : (N,6) tensor, relative state in the CWH frame
+    Output u_LQR : (N,3) tensor, Cartesian thrust in the CWH frame
+    Torch-differentiable in x (the outer loop backprops through it).
+    """
+    return -x @ _lqr_gain().to(x.dtype).T
+
+
+# ============================================================================
 #                                 NETWORKS
 # ============================================================================
 
@@ -214,7 +228,7 @@ class Surrogate(nn.Module):
         return x @ self.A.T + (u + self.g(torch.cat([x, u], 1))) @ self.B.T
 
     def step(self, x, u, dt):
-        """RK4 with zero-order hold on u (same convention as the plant)."""
+        """RK4 with zero-order hold on u (the plant also holds u over dt)."""
         k1 = self.xdot(x, u); k2 = self.xdot(x + 0.5 * dt * k1, u)
         k3 = self.xdot(x + 0.5 * dt * k2, u); k4 = self.xdot(x + dt * k3, u)
         return x + dt / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4)
@@ -273,10 +287,26 @@ def rollout(step_fn, policy, x0, H, dt, clamp):
 
 @torch.no_grad()
 def evaluate(plant, policy, x0, args):
-    xT, acc, fuel = rollout(plant, policy, x0, args.horizon, args.dt, args.clamp)
-    err = xT.norm(dim=1)
-    return dict(acc=acc.mean().item(), fuel=fuel.mean().item(),
-                med_err=err.median().item(), conv=(err < args.conv_tol).float().mean().item())
+    """Metrics on the plant. Failed runs score fail_penalty and never count as converged."""
+    X, U, valid = plant(policy, x0, args.horizon, args.dt, limit=args.clamp)
+    ok = valid.all(1)
+    acc = (safe_norm(X[:, 1:]) * args.dt).sum(1)
+    acc[~ok] = args.fail_penalty
+    fuel = (safe_norm(U) * args.dt).sum(1)
+    err = X[:, -1].norm(dim=1)
+    err[~ok] = float("inf")
+    return dict(acc=acc.mean().item(),
+                fuel=fuel[ok].mean().item() if ok.any() else float("nan"),   # successful runs only
+                med_err=err.median().item(),
+                conv=(err < args.conv_tol).float().mean().item(),
+                fail=(~ok).float().mean().item())
+
+
+def transitions(X, U, valid, hw):
+    """Successful (x, u, x_next) steps inside the surrogate's working box."""
+    x, u, xn = X[:, :-1][valid], U[valid], X[:, 1:][valid]
+    keep = (x.abs().amax(1) <= hw) & (xn.abs().amax(1) <= 1.5 * hw)
+    return x[keep], u[keep], xn[keep]
 
 
 def param_list(grad, policy):
@@ -305,7 +335,8 @@ def main():
     a("--clamp", type=float, default=50.0)
     a("--hidden", type=int, default=64)
     # surrogate
-    a("--surr_samples", type=int, default=20000)
+    a("--surr_samples", type=int, default=20000, help="initial plant steps before filtering")
+    a("--init_horizon", type=int, default=10, help="length of the initial random-control rollouts")
     a("--surr_steps", type=int, default=3000)
     a("--surr_lr", type=float, default=1e-3)
     a("--refit_every", type=int, default=50, help="0 = never refit")
@@ -333,23 +364,48 @@ def main():
     a("--w_acc", type=float, default=1.0)
     a("--c_fuel", type=float, default=0.3)
     a("--w_doa", type=float, default=1.0)
+    a("--no_doa", action="store_true",
+      help="never call doa_volume; train pi0 without the DOA objective")
     a("--grad_clip", type=float, default=5.0)
     a("--conv_tol", type=float, default=0.1)
+    a("--fail_penalty", type=float, default=1000.0,
+      help="acc score of a failed run; keep above any successful acc")
     a("--log_every", type=int, default=10)
+    a("--eval_starts", type=int, default=32,
+      help="plant starts for progress checks (first N of the train-box evaluation set)")
+    a("--final_eval_starts", type=int, default=512,
+      help="plant starts per box for the baseline and final comparisons")
+    ##########################################################################
+    ###  ADDED: --starts_file loads saved evaluation starts shared with koopman_lqr.py.
+    ###  It changes only what is evaluated, not training. Keep --final_eval_starts
+    ###  unchanged between runs: it still sets how many random numbers are drawn.
+    ##########################################################################
+    a("--starts_file", type=str, default="",
+      help="shared evaluation starts from make_starts.py (validation or test set)")
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
     args = ap.parse_args()
+    if not 1 <= args.eval_starts <= args.final_eval_starts:
+        ap.error("need 1 <= --eval_starts <= --final_eval_starts")
     if args.no_anchor:
         args.w_anchor = 0.0
+    if args.no_doa:
+        args.w_doa = 0.0
 
     torch.manual_seed(args.seed); np.random.seed(args.seed)
-    plant = orbitzoo_step
+    plant = orbitzoo_rollout
     print("== zubov_surrogate.py")
+    if args.no_doa:
+        print("DOA objective OFF (--no_doa): W does not affect the policy")
     t0 = time.time()
 
     # ---------------- 1. initial surrogate fit ----------------
-    X = (torch.rand(args.surr_samples, 6) * 2 - 1) * args.zubov_hw
-    U = (torch.rand(args.surr_samples, 3) * 2 - 1) * args.u_max
-    Xn = plant(X, U, args.dt).float()
-    data = [X, U, Xn]
+    n_roll = args.surr_samples // args.init_horizon
+    x0 = (torch.rand(n_roll, 6) * 2 - 1) * args.zubov_hw
+    random_u = lambda x: (torch.rand(len(x), 3) * 2 - 1) * args.u_max
+    data = list(transitions(*plant(random_u, x0, args.init_horizon, args.dt, limit=args.clamp),
+                            args.zubov_hw))
+    X, U, Xn = data
+    print(f"[surrogate] {len(X)} initial transitions from {n_roll} rollouts")
     surr = Surrogate()
 
     def fit_surrogate(steps):
@@ -397,22 +453,52 @@ def main():
         x = sample_collocation(args.n_col, args.zubov_hw)
         return zubov_residual(W_net, x, f_cl(x), args.qz, False).abs().mean().item()
 
-    x_eval_tr = (torch.rand(512, 6) * 2 - 1) * args.train_hw
-    x_eval_ood = (torch.rand(512, 6) * 2 - 1) * args.ood_hw
+    x_eval_tr = (torch.rand(args.final_eval_starts, 6) * 2 - 1) * args.train_hw
+    x_eval_ood = (torch.rand(args.final_eval_starts, 6) * 2 - 1) * args.ood_hw
+    ##########################################################################
+    ###  ADDED: replace the random evaluation starts with the shared ones. The random
+    ###  draws above are kept, so training is identical with or without this.
+    ##########################################################################
+    if args.starts_file:
+        from make_starts import load_starts
+        x_eval_tr, x_eval_ood = map(torch.from_numpy,
+                                    load_starts(args.starts_file, args.train_hw, args.ood_hw))
+        if args.eval_starts > len(x_eval_tr):
+            raise ValueError("--eval_starts is larger than the number of starts in --starts_file")
+        print(f"evaluation starts from {args.starts_file}")
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
+    x_eval_prog = x_eval_tr[:args.eval_starts]          # same starts at every progress check
     base_tr, base_ood = evaluate(plant, lqr_only, x_eval_tr, args), evaluate(plant, lqr_only, x_eval_ood, args)
+
+    def volume():
+        """(vol, grad) from doa_volume, or (None, None) with --no_doa."""
+        if args.no_doa:
+            return None, None
+        return doa_volume(W_net, policy, args.doa_level, args.zubov_hw)
+
+    def show(vol):
+        return "n/a" if vol is None else f"{vol:.3f}"
 
     li = inner_phase(args.inner_warmup)
     print(f"[warmup] inner loss {li[0]:.3e} (R^2 {li[1]:.3e}, anchor {li[2]:.3e}) "
-          f"| DOA vol {doa_volume(W_net, policy, args.doa_level, args.zubov_hw)[0]:.3f}")
+          f"| DOA vol {show(volume()[0])}")
 
     # ---------------- 3. alternate outer / inner ----------------
+    print(f"medErr and conv below use {args.eval_starts} train-box starts; "
+          ##########################################################################
+          ###  CHANGED: print the number of starts actually used.
+          ###  Old line(s), commented out:
+          ##########################################################################
+          # f"baseline and final use {args.final_eval_starts} per box")
+          f"baseline and final use {len(x_eval_tr)} per box")
+          ###  END OF ADDED / CHANGED BLOCK  #######################################
     print(f"{'it':>4} {'L_in':>9} {'L_out':>8} {'acc':>7} {'fuel':>7} {'DOAvol':>7} "
           f"{'mean|R|':>8} {'|grad|':>7} {'medErr':>7} {'conv':>5}")
     for it in range(1, args.n_outer + 1):
         x0 = (torch.rand(args.batch, 6) * 2 - 1) * args.train_hw
         _, acc, fuel = rollout(surr.step, policy, x0, args.horizon, args.dt, args.clamp)
         loss_track = args.w_acc * acc.mean() + args.c_fuel * fuel.mean()
-        vol, vgrad = doa_volume(W_net, policy, args.doa_level, args.zubov_hw)
+        vol, vgrad = volume()
         loss = loss_track
         if vgrad is not None and args.w_doa > 0:
             # inject the black-box gradient: d/dtheta sum(g*theta) = g
@@ -421,52 +507,53 @@ def main():
         opt_pi.zero_grad(); loss.backward()
         gnorm = torch.nn.utils.clip_grad_norm_(policy.parameters(), args.grad_clip).item()
         opt_pi.step()
-        L_out = loss_track.item() - args.w_doa * vol
+        L_out = loss_track.item() - (0.0 if vol is None else args.w_doa * vol)
 
         if args.refit_every and it % args.refit_every == 0:
             with torch.no_grad():
                 h = args.refit_starts // 2
                 xs = torch.cat([(torch.rand(h, 6) * 2 - 1) * args.train_hw,
                                 (torch.rand(args.refit_starts - h, 6) * 2 - 1) * args.ood_hw])
-                xr, Xs, Us, Xns = xs, [], [], []
-                for _ in range(args.horizon):
-                    u = policy(xr); xn = plant(xr, u, args.dt).float()
-                    Xs.append(xr); Us.append(u); Xns.append(xn)
-                    xr = xn.clamp(-args.clamp, args.clamp)
+                Xr, Ur, valid = plant(policy, xs, args.horizon, args.dt, limit=args.clamp)
+                ok = valid.all(1)
                 xsT, _, _ = rollout(surr.step, policy, xs, args.horizon, args.dt, args.clamp)
-                gap_before = (xsT - xr).norm(dim=1).median().item()
-                # keep only transitions inside the surrogate's working box
-                Xs, Us, Xns = torch.cat(Xs), torch.cat(Us), torch.cat(Xns)
-                keep = (Xs.abs().amax(1) <= args.zubov_hw) & (Xns.abs().amax(1) <= args.zubov_hw * 1.5)
-            data[0] = torch.cat([data[0], Xs[keep]]); data[1] = torch.cat([data[1], Us[keep]])
-            data[2] = torch.cat([data[2], Xns[keep]])
+                gap_before = (xsT[ok] - Xr[ok, -1]).norm(dim=1).median().item()   # nan if all fail
+            new = transitions(Xr, Ur, valid, args.zubov_hw)
+            data[:] = [torch.cat([old, add]) for old, add in zip(data, new)]
             err = fit_surrogate(args.refit_steps)
             with torch.no_grad():
                 xsT, _, _ = rollout(surr.step, policy, xs, args.horizon, args.dt, args.clamp)
-                gap_after = (xsT - xr).norm(dim=1).median().item()
+                gap_after = (xsT[ok] - Xr[ok, -1]).norm(dim=1).median().item()
             li = inner_phase(args.refit_inner)
-            print(f"[refit @ {it}] +{int(keep.sum())} transitions (total {len(data[0])}) | "
+            print(f"[refit @ {it}] +{len(new[0])} transitions (total {len(data[0])}) | "
+                  f"failed rollouts {int((~ok).sum())} | "
                   f"one-step err {err:.4f} | surrogate-vs-OrbitZoo median final-state gap "
                   f"{gap_before:.4f} -> {gap_after:.4f}")
         elif it % args.inner_every == 0:
             li = inner_phase(args.inner_steps)
 
         if it == 1 or it % args.log_every == 0:
-            ev = evaluate(plant, policy, x_eval_tr, args)
+            ev = evaluate(plant, policy, x_eval_prog, args)
             print(f"{it:4d} {li[0]:9.2e} {L_out:8.4f} {acc.mean().item():7.4f} {fuel.mean().item():7.4f} "
-                  f"{vol:7.3f} {mean_abs_R():8.4f} {gnorm:7.3f} {ev['med_err']:7.4f} {ev['conv']:5.2f}")
+                  f"{show(vol):>7} {mean_abs_R():8.4f} {gnorm:7.3f} {ev['med_err']:7.4f} {ev['conv']:5.2f}")
 
     # ---------------- 4. final evaluation on the REAL plant ----------------
     tr, ood = evaluate(plant, policy, x_eval_tr, args), evaluate(plant, policy, x_eval_ood, args)
     print(f"\n== final evaluation on plant "
           f"(horizon {args.horizon}, conv tol {args.conv_tol}) ==")
-    for name, b, r in [("train box", base_tr, tr), ("OOD box", base_ood, ood)]:
+    ##########################################################################
+    ###  CHANGED (rename): box labels, same as koopman_lqr.py.
+    ###  Old line(s), commented out:
+    ##########################################################################
+    # for name, b, r in [("train box", base_tr, tr), ("OOD box", base_ood, ood)]:
+    for name, b, r in [("near box", base_tr, tr), ("far box", base_ood, ood)]:
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
         print(f"  {name:9s} LQR only : acc {b['acc']:.4f} fuel {b['fuel']:.4f} "
-              f"medErr {b['med_err']:.4f} conv {b['conv']:.2f}")
+              f"medErr {b['med_err']:.4f} conv {b['conv']:.2f} fail {b['fail']:.2f}")
         print(f"  {'':9s} LQR + pi0: acc {r['acc']:.4f} fuel {r['fuel']:.4f} "
-              f"medErr {r['med_err']:.4f} conv {r['conv']:.2f}")
+              f"medErr {r['med_err']:.4f} conv {r['conv']:.2f} fail {r['fail']:.2f}")
     print(f"  DOA volume (fraction of [-{args.zubov_hw},{args.zubov_hw}]^6, W<{args.doa_level}): "
-          f"{doa_volume(W_net, policy, args.doa_level, args.zubov_hw)[0]:.3f}")
+          f"{show(volume()[0])}")
     print(f"  wall time {time.time() - t0:.1f}s")
     torch.save({"policy": policy.state_dict(), "W": W_net.state_dict(),
                 "surrogate": surr.state_dict(), "args": vars(args)}, "zubov_surrogate.pt")
