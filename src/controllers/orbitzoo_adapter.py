@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-ROOT = Path(__file__).resolve().parents[1]     # this folder sits at the project root
+ROOT = Path(__file__).resolve().parents[2]     # project root (this file is in src/controllers/)
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from src.dynamics.orekit.main import OrekitDynamics, OrekitBody   # keep first: starts the Java VM
