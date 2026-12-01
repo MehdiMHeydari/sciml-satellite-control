@@ -161,6 +161,7 @@ def pd_controller(x_rel: np.ndarray) -> np.ndarray:
     vel_err = x_rel[3:]
     return -kp * pos_err - kd * vel_err
 
-results = evaluate_controller(pd_controller)
-print(f"Final Position Error: {results['final_pos_error_m']:.2f} m")
-print(f"Total Fuel Used:      {results['fuel_used_kg']:.6f} kg")
+if __name__ == "__main__":
+    results = evaluate_controller(pd_controller)
+    print(f"Final Position Error: {results['final_pos_error_m']:.2f} m")
+    print(f"Total Fuel Used:      {results['fuel_used_kg']:.6f} kg")
