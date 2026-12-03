@@ -41,7 +41,10 @@ def nanmean(v):
 
 
 def to_nd(x):
-    return np.concatenate([x[:3] / L, x[3:] / (L * N)])
+    # get_relative_state_rtn returns the inertial velocity difference in RTN axes;
+    # CWH needs the velocity seen in the rotating frame, so remove w x r.
+    v = x[3:] + N * np.array([x[1], -x[0], 0.0])
+    return np.concatenate([x[:3] / L, v / (L * N)])
 
 
 def to_accel(u):
