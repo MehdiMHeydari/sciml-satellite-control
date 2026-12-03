@@ -23,8 +23,10 @@ Units: CWH frame, nondimensional, mean motion n = 1 (one orbit = 2*pi).
 
 lqr_controller is a continuous-time LQR on the CWH model (weights LQR_Q, LQR_R).
 
-BLACK BOXES: doa_volume and lyapunov_anchor_P
-are NOT implemented (they raise NotImplementedError). Fill them in before running.
+doa_volume is implemented: Sobol Monte Carlo volume plus a rollout-based gradient
+(smoothed indicator, dW/dtheta from the Zubov identity along surrogate rollouts).
+BLACK BOX: lyapunov_anchor_P is NOT implemented (it raises NotImplementedError);
+run with --no_anchor until it is filled in.
 With --no_doa, doa_volume is never called: pi0 trains on tracking and fuel only,
 so W (still trained) has no influence on the policy.
 zubov_residual is the residual of Zubov's equation (Koike & Qian 2026, eq. 4).
@@ -44,20 +46,63 @@ from orbitzoo_adapter import orbitzoo_rollout
 #                              BLACK-BOX HOOKS
 # ============================================================================
 
-def doa_volume(W_fn, policy, c=0.9, half_width=3.0):
-    """[BLACK BOX] Volume of the domain of attraction {x : W(x) < c}.
+def doa_volume(W_fn, policy, c=0.9, half_width=3.0, *, step_fn, dt, qz, clamp,
+               T=30, tau=0.05, n_pts=2 ** 17, max_shell=4096, seed=None):
+    """Volume of the domain of attraction {x : W(x) < c}, and its gradient wrt pi0.
+
+    Volume: scrambled-Sobol Monte Carlo, fraction of [-h,h]^6 with W < c. No derivatives.
+
+    Gradient (rollout method). The indicator is smoothed to sigmoid((c - W)/tau).
+    W depends on the policy only through training, so dW/dtheta is taken from the
+    Zubov equation along closed-loop trajectories (V = 1 - W obeys dV/dt = Psi V):
+
+        W_roll(x0; theta) = 1 - (1 - W_net(x_T)) * exp(-sum_k Psi(x_k) dt),
+        x_{k+1} = step_fn(x_k, policy(x_k), dt),  Psi(x) = qz |x|^2.
+
+    Only points in the shell |W - c| < 5 tau contribute, so only those are rolled
+    out (at most max_shell of them, subsampled and reweighted). W_net is a frozen
+    function of x_T; its own dependence on theta is ignored.
 
     Input
-      W_fn       : callable, x (N,6) -> W (N,)
-      policy     : the pi0 policy network (nn.Module)
-      c          : DOA level set (default 0.9, fixed across methods)
-      half_width : half-width h of the state box [-h,h]^6
+      W_fn, policy, c, half_width : as before
+      step_fn : (x, u, dt) -> x_next, the (differentiable) surrogate step
+      dt, qz, clamp : time step, Zubov Q = qz*I, state clamp used after each step
+      T       : rollout length for W_roll;  tau : sigmoid width
+      n_pts   : Monte Carlo points (power of 2);  max_shell : cap on rolled-out points
     Output
-      vol  : float, Vol({W < c}) (as a fraction of [-h,h]^6)
-      grad : d vol / d(policy params), as a list aligned with
-             policy.parameters() or a flat vector
+      vol  : float, fraction of the box with W < c
+      grad : list of tensors aligned with policy.parameters(), d V_tau / d theta
     """
-    raise NotImplementedError("Fill in doa_volume()")
+    params = list(policy.parameters())
+    gen = torch.Generator().manual_seed(seed) if seed is not None else None
+    sob = torch.quasirandom.SobolEngine(6, scramble=True,
+                                        seed=None if seed is None else int(seed))
+    x = (sob.draw(n_pts) * 2 - 1) * half_width
+    with torch.no_grad():
+        w0 = W_fn(x)
+    vol = (w0 < c).float().mean().item()
+
+    shell = (w0 - c).abs() < 5 * tau
+    n_shell = int(shell.sum())
+    if n_shell == 0:
+        return vol, [torch.zeros_like(p) for p in params]
+    xs = x[shell]
+    if n_shell > max_shell:
+        idx = torch.randperm(n_shell, generator=gen)[:max_shell]
+        xs = xs[idx]
+    weight = n_shell / (len(xs) * n_pts)        # each kept point stands for n_shell/len(xs) shell points
+
+    # differentiable rollout through the surrogate under the current policy
+    xk, psi_int = xs, 0.0
+    for _ in range(T):
+        psi_int = psi_int + qz * (xk * xk).sum(-1) * dt
+        xk = step_fn(xk, policy(xk), dt).clamp(-clamp, clamp)
+    w_roll = 1.0 - (1.0 - W_fn(xk)) * torch.exp(-psi_int)
+    v_tau = weight * torch.sigmoid((c - w_roll) / tau).sum()
+
+    grads = torch.autograd.grad(v_tau, params, allow_unused=True)
+    grads = [torch.zeros_like(p) if g is None else g.detach() for g, p in zip(grads, params)]
+    return vol, grads
 
 
 def zubov_residual(W_net, x, f, qz, create_graph):
@@ -355,6 +400,10 @@ def main():
     a("--inner_every", type=int, default=10)
     a("--inner_steps", type=int, default=100)
     a("--doa_level", type=float, default=0.9)
+    a("--doa_T", type=int, default=30, help="rollout steps for the DOA gradient (W_roll)")
+    a("--doa_tau", type=float, default=0.05, help="sigmoid width of the smoothed DOA indicator")
+    a("--doa_pts", type=int, default=2 ** 17, help="Sobol points for the DOA volume")
+    a("--doa_shell_max", type=int, default=4096, help="max shell points rolled out per gradient")
     # outer loop
     a("--n_outer", type=int, default=200)
     a("--batch", type=int, default=256)
@@ -474,7 +523,10 @@ def main():
         """(vol, grad) from doa_volume, or (None, None) with --no_doa."""
         if args.no_doa:
             return None, None
-        return doa_volume(W_net, policy, args.doa_level, args.zubov_hw)
+        return doa_volume(W_net, policy, args.doa_level, args.zubov_hw,
+                          step_fn=surr.step, dt=args.dt, qz=args.qz, clamp=args.clamp,
+                          T=args.doa_T, tau=args.doa_tau, n_pts=args.doa_pts,
+                          max_shell=args.doa_shell_max)
 
     def show(vol):
         return "n/a" if vol is None else f"{vol:.3f}"
