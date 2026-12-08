@@ -40,6 +40,7 @@ import torch.nn as nn
 from scipy.linalg import solve_continuous_are
 
 from orbitzoo_adapter import orbitzoo_rollout
+from scipy.linalg import solve_continuous_are, solve_continuous_lyapunov
 
 
 # ============================================================================
@@ -148,19 +149,14 @@ def zubov_residual(W_net, x, f, qz, create_graph):
 
 
 def lyapunov_anchor_P(A_cl, qz):
-    """[BLACK BOX] Local Zubov solution near the origin, W(x) ~ x^T P x.
-
-    P solves the Lyapunov equation  A_cl^T P + P A_cl = -Qz,  Qz = qz * I.
-
-    Input
-      A_cl : (6,6) numpy array, closed-loop Jacobian d f_cl / dx at x = 0
-      qz   : float, Qz = qz * I
-    Output
-      P : (6,6) symmetric float32 torch tensor, or None if no anchor should
-          be used (e.g. A_cl is not Hurwitz); None disables the anchor term
-          for that inner phase.
-    """
-    raise NotImplementedError("Fill in lyapunov_anchor_P()")
+    """Local Zubov solution near the origin, W(x) ~ x^T P x."""
+    eigvals = np.linalg.eigvals(A_cl)
+    if np.any(eigvals.real >= -1e-6):
+        return None
+    Qz = qz * np.eye(6, dtype=np.float64)
+    P = solve_continuous_lyapunov(A_cl.T, -Qz)
+    P = 0.5 * (P + P.T)
+    return torch.as_tensor(P, dtype=torch.float32)
 
 
 # ============================================================================
