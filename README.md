@@ -11,7 +11,7 @@ We look at station-keeping for a satellite relative to a target in low Earth orb
 pip install -r requirements.txt
 ```
 
-**You also need the `orekit-data/` folder.** Orekit will not start without it. The data folder is not tracked in this repository. We included it with our submission, and it can also be downloaded from https://gitlab.orekit.org/orekit/orekit-data (the archive unzips as `orekit-data-main`, rename it to `orekit-data`). Put the folder in the repo root so it looks like this:
+**You also need the `orekit-data/` folder.** Orekit will not start without it. The data folder is not tracked in this repository. Download it from https://gitlab.orekit.org/orekit/orekit-data (the archive unzips as `orekit-data-main`, rename it to `orekit-data`) and put it in the repo root so it looks like this:
 
 ```
 sciml-satellite-control/
