@@ -28,8 +28,17 @@ Units match zubov_surrogate.py: CWH frame, nondimensional, mean motion n = 1
 The default plant is the nonlinear circular-chief relative dynamics. Its
 linearization at the origin is the Clohessy-Wiltshire-Hill model, plus an
 optional linear drag. `--plant cwh` uses that linear model alone.
-`--plant orbitzoo` calls orbitzoo_step, which is still a hook.
+`--plant orbitzoo` uses the Orekit plant through orbitzoo_adapter.py: data
+comes from short random-control rollouts, and evaluation runs full closed-loop
+rollouts. The default state box, clamp and cost weights were chosen for the
+built-in plant, so set them explicitly for this one.
 """
+##########################################################################
+###  CHANGED: the docstring paragraph about --plant orbitzoo (just above) is new.
+###  The line it replaced is kept here, commented out:
+##########################################################################
+# `--plant orbitzoo` calls orbitzoo_step, which is still a hook.
+###  END OF ADDED / CHANGED BLOCK  #######################################
 from __future__ import annotations
 
 import argparse
@@ -108,17 +117,49 @@ def make_plant(kind, drag):
     if kind == "nonlinear":
         return lambda x, u, dt: rk4_step(lambda xx, uu: nonlinear_xdot(xx, uu, drag=drag), x, u, dt)
     if kind == "orbitzoo":
-        return orbitzoo_step
+        ##########################################################################
+        ###  CHANGED: orbitzoo has no one-step plant. Returning None tells the rest of
+        ###  the file to use full rollouts through orbitzoo_adapter.py instead.
+        ##########################################################################
+        # return orbitzoo_step
+        return None
+        ###  END OF ADDED / CHANGED BLOCK  #######################################
     raise ValueError(f"unknown plant {kind!r}")
 
 
-def orbitzoo_step(x, u, dt):
-    """Hook for the OrbitZoo / Orekit plant. Same contract as in zubov_es.py.
+##########################################################################
+###  CHANGED: switched with orbitzoo_adapter.py and used rollouts instead of steps to use simulate.py
+##########################################################################
+# def orbitzoo_step(x, u, dt):
+    # """Hook for the OrbitZoo / Orekit plant. Same contract as in zubov_es.py.
+#
+    # x : (N, 6) relative state, u : (N, 3) thrust, dt : float.
+    # Returns x_next with the same shape, frame, and units.
+    # """
+    # raise NotImplementedError("Fill in orbitzoo_step() before using --plant orbitzoo")
+###  END OF ADDED / CHANGED BLOCK  #######################################
 
-    x : (N, 6) relative state, u : (N, 3) thrust, dt : float.
-    Returns x_next with the same shape, frame, and units.
-    """
-    raise NotImplementedError("Fill in orbitzoo_step() before using --plant orbitzoo")
+
+##########################################################################
+###  ADDED: collect_orbitzoo and to_pairs. They gather Orekit training data
+###  as short random-control rollouts and turn them into (x, u, x_next).
+###  orbitzoo_adapter is imported inside the function, so the built-in plants
+###  never load Orekit.
+##########################################################################
+def collect_orbitzoo(n_samples, hw, u_max, dt, clamp, generator, H=10):
+    """Short random-control Orekit rollouts. n_samples counts plant steps before filtering."""
+    from orbitzoo_adapter import orbitzoo_rollout
+    x0, _ = sample_xu(n_samples // H, hw, u_max, generator)
+    random_u = lambda x: sample_xu(len(x), hw, u_max, generator)[1]
+    return orbitzoo_rollout(random_u, x0.float(), H, dt, limit=clamp)
+
+
+def to_pairs(X, U, valid, hw):
+    """Successful steps inside the working box, as numpy (x, u, x_next)."""
+    x, u, xn = X[:, :-1][valid], U[valid], X[:, 1:][valid]
+    keep = (x.abs().amax(1) <= hw) & (xn.abs().amax(1) <= 1.5 * hw)
+    return tuple(a[keep].double().numpy() for a in (x, u, xn))
+###  END OF ADDED / CHANGED BLOCK  #######################################
 
 
 def _jacobian(xdot, eps=1e-6):
@@ -395,18 +436,54 @@ class LinearDiscreteLQR(nn.Module):
         return ut[0] if single else ut
 
 
-def fit_koopman_lqr(plant, dt, degree, n_samples, hw, u_max, ridge, q_diag, r_u, q_lift, seed, feature_decay=0.0):
+##########################################################################
+###  CHANGED: fit_koopman_lqr takes a new argument, clamp (state limit for the
+###  OrbitZoo data rollouts). Old signature, commented out:
+##########################################################################
+# def fit_koopman_lqr(plant, dt, degree, n_samples, hw, u_max, ridge, q_diag, r_u, q_lift, seed, feature_decay=0.0):
+def fit_koopman_lqr(plant, dt, degree, n_samples, hw, u_max, ridge, q_diag, r_u, q_lift, seed, feature_decay=0.0, clamp=50.0):
     """Fit EDMDc on `plant` and design the lifted discrete LQR.
 
     Returns the controller and a dict of fit diagnostics. One fifth of the
-    pairs is held out of the regression and used only for the one-step RMSE.
+    data is held out of the regression and used only for the one-step RMSE
+    (split by whole rollout when plant is None, i.e. OrbitZoo). clamp is the
+    state limit of the OrbitZoo data rollouts.
     """
+    ##########################################################################
+    ###  CHANGED: the last sentences of the docstring above are new.
+    ###  The line they replaced, commented out:
+    ##########################################################################
+    # pairs is held out of the regression and used only for the one-step RMSE.
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
     powers = monomial_powers(degree)
     generator = torch.Generator().manual_seed(seed)
-    x, u, x_next = collect_pairs(plant, n_samples, hw, u_max, dt, generator)
-    n_hold = max(1, n_samples // 5)
-    x_fit, u_fit, xn_fit = x[:-n_hold], u[:-n_hold], x_next[:-n_hold]
-    x_hold, u_hold, xn_hold = x[-n_hold:], u[-n_hold:], x_next[-n_hold:]
+    ##########################################################################
+    ###  CHANGED: where the data comes from. Original lines, commented out:
+    ##########################################################################
+    # x, u, x_next = collect_pairs(plant, n_samples, hw, u_max, dt, generator)
+    # n_hold = max(1, n_samples // 5)
+    # x_fit, u_fit, xn_fit = x[:-n_hold], u[:-n_hold], x_next[:-n_hold]
+    # x_hold, u_hold, xn_hold = x[-n_hold:], u[-n_hold:], x_next[-n_hold:]
+    ##########################################################################
+    ###  ADDED: for OrbitZoo, collect rollouts and hold out WHOLE rollouts, so one
+    ###  trajectory is never in both the fit and holdout sets. The else branch is
+    ###  the original behaviour for the built-in plants. Also stops with a clear
+    ###  error if too few fitting pairs survive.
+    ##########################################################################
+    if plant is None:      # OrbitZoo: split by whole rollout
+        X, U, valid = collect_orbitzoo(n_samples, hw, u_max, dt, clamp, generator)
+        h = max(1, len(X) // 5)
+        x_fit, u_fit, xn_fit = to_pairs(X[:-h], U[:-h], valid[:-h], hw)
+        x_hold, u_hold, xn_hold = to_pairs(X[-h:], U[-h:], valid[-h:], hw)
+        n_hold = len(x_hold)
+    else:
+        x, u, x_next = collect_pairs(plant, n_samples, hw, u_max, dt, generator)
+        n_hold = max(1, n_samples // 5)
+        x_fit, u_fit, xn_fit = x[:-n_hold], u[:-n_hold], x_next[:-n_hold]
+        x_hold, u_hold, xn_hold = x[-n_hold:], u[-n_hold:], x_next[-n_hold:]
+    if len(x_fit) < powers.shape[0] + N_CONTROL:
+        raise RuntimeError(f"only {len(x_fit)} fitting pairs; raise --n_samples or check the box and clamp")
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
 
     psi = lift_numpy(x_fit, powers)
     scale = np.maximum(psi.std(axis=0), 1e-8)
@@ -473,7 +550,33 @@ def rollout(plant, policy, x0, horizon, dt, clamp):
 
 
 @torch.no_grad()
-def evaluate(plant, policy, x0, horizon, dt, clamp, conv_tol):
+##########################################################################
+###  CHANGED: evaluate takes a new argument, fail_penalty. Old signature:
+##########################################################################
+# def evaluate(plant, policy, x0, horizon, dt, clamp, conv_tol):
+def evaluate(plant, policy, x0, horizon, dt, clamp, conv_tol, fail_penalty=1000.0):
+    ##########################################################################
+    ###  ADDED: OrbitZoo evaluation. Runs full closed-loop rollouts (no reset at
+    ###  every step). Failed runs get fail_penalty as acc, never count as
+    ###  converged, and are reported as fail. fuel averages successful runs only.
+    ###  The original code below this block still handles the built-in plants.
+    ##########################################################################
+    if plant is None:
+        from orbitzoo_adapter import orbitzoo_rollout
+        X, U, valid = orbitzoo_rollout(policy, x0.float(), horizon, dt, limit=clamp)
+        ok = valid.all(1)
+        X, U = X.double(), U.double()
+        acc = X[:, 1:].norm(dim=2).sum(1) * dt
+        acc[~ok] = fail_penalty
+        fuel = U.norm(dim=2).sum(1) * dt
+        err = X[:, -1].norm(dim=1)
+        err[~ok] = float("inf")
+        return dict(acc=acc.mean().item(),
+                    fuel=fuel[ok].mean().item() if ok.any() else float("nan"),
+                    med_err=err.median().item(),
+                    conv=(err < conv_tol).double().mean().item(),
+                    fail=(~ok).double().mean().item())
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
     x_T, acc, fuel = rollout(plant, policy, x0, horizon, dt, clamp)
     err = x_T.norm(dim=1)
     finite = torch.isfinite(err)
@@ -491,7 +594,16 @@ def cwh_one_step_rmse(x, u, x_next, dt):
 
 
 def _fmt(metrics):
-    return "acc {acc:.4f}   fuel {fuel:.4f}   med_err {med_err:.4e}   conv {conv:.2f}".format(**metrics)
+    ##########################################################################
+    ###  CHANGED: also print fail when it was measured (OrbitZoo only).
+    ###  Original line, commented out:
+    ##########################################################################
+    # return "acc {acc:.4f}   fuel {fuel:.4f}   med_err {med_err:.4e}   conv {conv:.2f}".format(**metrics)
+    line = "acc {acc:.4f}   fuel {fuel:.4f}   med_err {med_err:.4e}   conv {conv:.2f}".format(**metrics)
+    if "fail" in metrics:
+        line += f"   fail {metrics['fail']:.2f}"
+    return line
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
 
 
 # ============================================================================
@@ -509,8 +621,33 @@ def main():
     a("--dt", type=float, default=0.1)
     a("--u_max", type=float, default=1.5)
     a("--horizon", type=int, default=80)
-    a("--train_hw", type=float, default=0.2, help="half-width of the box data is drawn from")
-    a("--ood_hw", type=float, default=0.35)
+    ##########################################################################
+    ###  CHANGED (rename): the evaluation box is now --near_hw / --far_hw. The old names
+    ###  (--train_hw / --ood_hw) still work. They only choose test starts, not training data.
+    ###  Old line(s), commented out:
+    ##########################################################################
+    # a("--train_hw", type=float, default=0.2, help="half-width of the box data is drawn from")
+    a("--near_hw", "--train_hw", dest="train_hw", type=float, default=0.2,
+      help="half-width of the NEAR test box (starting states for evaluation only)")
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
+    ##########################################################################
+    ###  ADDED: --data_hw separates the model's data range from the test box.
+    ###  --starts_file loads saved test starts shared with zubov_surrogate.py.
+    ##########################################################################
+    a("--data_hw", type=float, default=None,
+      help="half-width of the box the MODEL is fitted on (default: --train_hw)")
+    a("--starts_file", type=str, default="",
+      help="shared test starts from make_starts.py; replaces the random --n_eval starts")
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
+    ##########################################################################
+    ###  CHANGED (rename): the evaluation box is now --near_hw / --far_hw. The old names
+    ###  (--train_hw / --ood_hw) still work. They only choose test starts, not training data.
+    ###  Old line(s), commented out:
+    ##########################################################################
+    # a("--ood_hw", type=float, default=0.35)
+    a("--far_hw", "--ood_hw", dest="ood_hw", type=float, default=0.35,
+      help="half-width of the FAR test box (starting states for evaluation only)")
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
     a("--ridge", type=float, default=1e-8)
     a("--q_pos", type=float, default=10.0)
     a("--q_vel", type=float, default=1.0)
@@ -522,6 +659,22 @@ def main():
     a("--conv_tol", type=float, default=0.05)
     a("--save", type=str, default="", help="optional .npz path for the fitted Koopman controller")
     args = ap.parse_args()
+    ##########################################################################
+    ###  ADDED: resolve the data range, and load the shared starts if given.
+    ##########################################################################
+    data_hw = args.train_hw if args.data_hw is None else args.data_hw
+    starts = None
+    if args.starts_file:
+        from make_starts import load_starts
+        ##########################################################################
+        ###  CHANGED (rename): box labels.
+        ###  Old line(s), commented out:
+        ##########################################################################
+        # starts = dict(zip(("train box", "ood box"),
+        starts = dict(zip(("near box", "far box"),
+        ###  END OF ADDED / CHANGED BLOCK  #######################################
+                          load_starts(args.starts_file, args.train_hw, args.ood_hw)))
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
 
     assert_nonlinear_linearizes_to_cwh()
     torch.manual_seed(args.seed)
@@ -530,15 +683,51 @@ def main():
     plant = make_plant(args.plant, args.drag)
     q_diag = np.array([args.q_pos] * 3 + [args.q_vel] * 3, dtype=np.float64)
     koopman, info = fit_koopman_lqr(
-        plant, args.dt, args.degree, args.n_samples, args.train_hw, args.u_max,
+        ##########################################################################
+        ###  CHANGED: fit the model on data_hw instead of train_hw.
+        ###  Old line(s), commented out:
+        ##########################################################################
+        # plant, args.dt, args.degree, args.n_samples, args.train_hw, args.u_max,
+        plant, args.dt, args.degree, args.n_samples, data_hw, args.u_max,
+        ###  END OF ADDED / CHANGED BLOCK  #######################################
         args.ridge, q_diag, args.r_u, args.q_lift, args.seed, args.feature_decay,
+        ##########################################################################
+        ###  ADDED: pass --clamp through to the OrbitZoo data rollouts.
+        ##########################################################################
+        clamp=args.clamp,
+        ###  END OF ADDED / CHANGED BLOCK  #######################################
     )
     baseline, base_info = cwh_lqr(args.dt, q_diag, args.r_u, args.u_max)
 
     # Held-out pairs are rebuilt with the same seed offset so the CWH RMSE
     # is scored on a fresh draw from the training distribution, not the fit set.
     gen = torch.Generator().manual_seed(args.seed + 1)
-    x_s, u_s, xn_s = collect_pairs(plant, max(2000, args.n_samples // 5), args.train_hw, args.u_max, args.dt, gen)
+    ##########################################################################
+    ###  CHANGED: the fresh prediction-test data. Original line, commented out:
+    ##########################################################################
+    # x_s, u_s, xn_s = collect_pairs(plant, max(2000, args.n_samples // 5), args.train_hw, args.u_max, args.dt, gen)
+    ##########################################################################
+    ###  ADDED: for OrbitZoo the fresh test data also comes from rollouts.
+    ##########################################################################
+    n_test = max(2000, args.n_samples // 5)
+    if plant is None:
+        x_s, u_s, xn_s = to_pairs(*collect_orbitzoo(
+            ##########################################################################
+            ###  CHANGED: the OrbitZoo prediction-test data uses the model's data range.
+            ###  Old line(s), commented out:
+            ##########################################################################
+            # n_test, args.train_hw, args.u_max, args.dt, args.clamp, gen), args.train_hw)
+            n_test, data_hw, args.u_max, args.dt, args.clamp, gen), data_hw)
+            ###  END OF ADDED / CHANGED BLOCK  #######################################
+    else:
+        ##########################################################################
+        ###  CHANGED: same for the built-in plants.
+        ###  Old line(s), commented out:
+        ##########################################################################
+        # x_s, u_s, xn_s = collect_pairs(plant, n_test, args.train_hw, args.u_max, args.dt, gen)
+        x_s, u_s, xn_s = collect_pairs(plant, n_test, data_hw, args.u_max, args.dt, gen)
+        ###  END OF ADDED / CHANGED BLOCK  #######################################
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
     cwh_rmse = cwh_one_step_rmse(x_s, u_s, xn_s, args.dt)
     koop_rmse = float(np.sqrt(np.mean(
         (koopman.predict(torch.tensor(x_s), torch.tensor(u_s)).detach().numpy() - xn_s) ** 2
@@ -546,7 +735,13 @@ def main():
 
     print(
         f"[plant] {args.plant}   dt {args.dt}   drag {args.drag if args.plant == 'nonlinear' else 0.0}"
-        f"   train box +/-{args.train_hw}"
+        ##########################################################################
+        ###  CHANGED (rename): box label.
+        ###  Old line(s), commented out:
+        ##########################################################################
+        # f"   train box +/-{args.train_hw}"
+        f"   near box +/-{args.train_hw}"
+        ###  END OF ADDED / CHANGED BLOCK  #######################################
     )
     print(
         f"[edmd] degree {args.degree}   observables {info['n_obs']}"
@@ -561,12 +756,40 @@ def main():
 
     def report(title, hw):
         x0 = (torch.rand(args.n_eval, N_STATE) * 2.0 - 1.0) * hw
-        print(f"[eval] {title} +/-{hw}   {args.n_eval} starts   horizon {args.horizon}")
+        ##########################################################################
+        ###  ADDED: use the shared starts. The random draw above is kept so that the
+        ###  random number stream is unchanged.
+        ##########################################################################
+        if starts is not None:
+            x0 = torch.from_numpy(starts[title])
+        ###  END OF ADDED / CHANGED BLOCK  #######################################
+        ##########################################################################
+        ###  CHANGED: print the number of starts actually used, and their source.
+        ###  Old line(s), commented out:
+        ##########################################################################
+        # print(f"[eval] {title} +/-{hw}   {args.n_eval} starts   horizon {args.horizon}")
+        print(f"[eval] {title} +/-{hw}   {len(x0)} starts   horizon {args.horizon}")
+        if starts is not None:
+            print(f"        starts from {args.starts_file}")
+        ###  END OF ADDED / CHANGED BLOCK  #######################################
         print("        CWH-LQR     " + _fmt(evaluate(plant, baseline, x0, args.horizon, args.dt, args.clamp, args.conv_tol)))
         print("        Koopman-LQR " + _fmt(evaluate(plant, koopman, x0, args.horizon, args.dt, args.clamp, args.conv_tol)))
 
-    report("train box", args.train_hw)
-    report("ood box", args.ood_hw)
+    ##########################################################################
+    ###  CHANGED (rename): box labels.
+    ###  Old line(s), commented out:
+    ##########################################################################
+    # report("train box", args.train_hw)
+    # report("ood box", args.ood_hw)
+    report("near box", args.train_hw)
+    report("far box", args.ood_hw)
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
+    ##########################################################################
+    ###  ADDED: report the data range and the amount actually used for fitting.
+    ##########################################################################
+    print(f"[data] model fitted on box +/-{data_hw}: {info['n_fit']} fitting steps, "
+          f"{info['n_hold']} held out (counts after filtering)")
+    ###  END OF ADDED / CHANGED BLOCK  #######################################
 
     if args.save:
         koopman.save(args.save)

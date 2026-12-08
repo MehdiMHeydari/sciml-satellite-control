@@ -14,12 +14,15 @@ import math
 import sys
 import time
 from pathlib import Path
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
-for p in (ROOT, ROOT / "src", ROOT / "src" / "rl", ROOT / "scripts"):
+for p in (ROOT, ROOT / "src", ROOT / "src" / "controllers", ROOT / "src" / "rl", ROOT / "scripts"):
     sys.path.insert(0, str(p))
 
 import simulate  # noqa: E402  (starts the JVM)
@@ -58,7 +61,7 @@ def wrap(name, policy):
 
 
 def load_koopman(r_u):
-    path = ROOT / "PINN Code tentative version 1" / "koopman_lqr.py"
+    path = ROOT / "src" / "controllers" / "koopman_lqr.py"
     spec = importlib.util.spec_from_file_location("koopman_lqr", path)
     km = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(km)
@@ -117,8 +120,90 @@ def run(ctrl, seed, offset=None):
     return dict(final_err_m=float(e[-1]), int_err_m_s=float(e.sum() * DT_S),
                 fuel_g=float(r["fuel_used_kg"] * 1e3),
                 t_10m_s=float(hit[0] * DT_S) if len(hit) else float("nan"),
-                success=float(e[-1] < 10.0))
+                success=float(e[-1] < 10.0),
+                time_s=r["time_s"], err_hist=e, fuel_hist_g=r["fuel_history"] * 1e3)
 
+L_ZUBOV = 500.0
+N_ZUBOV = math.sqrt(MU / 6878e3 ** 3)
+
+
+def wrap_zubov(name, policy):
+    omega = np.array([0.0, 0.0, N_ZUBOV], dtype=np.float32)
+
+    def ctrl(x_rel):
+        pos = np.asarray(x_rel[:3], dtype=np.float32)
+        vel_rot = np.asarray(x_rel[3:], dtype=np.float32) - np.cross(omega, pos)
+        x_nd = np.concatenate([pos / L_ZUBOV, vel_rot / (L_ZUBOV * N_ZUBOV)])
+        with torch.no_grad():
+            u_nd = policy(torch.from_numpy(x_nd)[None])[0].numpy()
+        return np.asarray(u_nd, dtype=np.float64) * L_ZUBOV * (N_ZUBOV ** 2)
+
+    ctrl.__name__ = name
+    return ctrl
+
+
+def load_zubov_pinn(ckpt_path):
+    path = ROOT / "src" / "controllers" / "zubov_surrogate.py"
+    spec = importlib.util.spec_from_file_location("zubov_surrogate", path)
+    zs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(zs)
+
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    cargs = ckpt["args"]
+
+    pinn_policy = zs.Policy(u_max=cargs["u_max"], hidden=cargs["hidden"])
+    pinn_policy.load_state_dict(ckpt["policy"])
+    pinn_policy.eval()
+
+    lqr_base = zs.Policy(u_max=cargs["u_max"], hidden=cargs["hidden"], zero_init=True)
+    lqr_base.eval()
+    return pinn_policy, lqr_base
+
+def plot_trajectories(rows, out_prefix, n_ppo):
+    """Save a 2-panel (position error & cumulative fuel burn) figure per scenario."""
+    by_scen = {}
+    for (s, c), res in rows.items():
+        label = f"PPO ({n_ppo} seeds)" if c.startswith("PPO") else c
+        by_scen.setdefault(s, {}).setdefault(label, []).extend(res)
+
+    for sname, ctrl_dict in by_scen.items():
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
+        for label, res in ctrl_dict.items():
+            t = res[0]["time_s"]
+            errs = np.vstack([r["err_hist"] for r in res])
+            fuels = np.vstack([r["fuel_hist_g"] for r in res])
+
+            lw = 2.4 if "PINN" in label else 1.5
+            ls = "--" if "Koopman" in label else "-"
+
+            e_mean, e_std = errs.mean(axis=0), errs.std(axis=0)
+            f_mean, f_std = fuels.mean(axis=0), fuels.std(axis=0)
+
+            line, = ax1.plot(t, e_mean, lw=lw, ls=ls, label=label)
+            ax1.fill_between(t, np.maximum(1e-3, e_mean - e_std), e_mean + e_std,
+                             color=line.get_color(), alpha=0.14)
+
+            ax2.plot(t, f_mean, lw=lw, ls=ls, color=line.get_color(), label=label)
+            ax2.fill_between(t, np.maximum(0.0, f_mean - f_std), f_mean + f_std,
+                             color=line.get_color(), alpha=0.14)
+
+        ax1.axhline(10.0, color="k", ls=":", lw=1.0, label="10 m threshold")
+        ax1.set_yscale("log")
+        ax1.set_ylabel("Position Error (m)")
+        ax1.set_title(f"Controller Rollout Comparison — {sname}")
+        ax1.grid(True, which="both", alpha=0.25)
+        ax1.legend(loc="upper right", ncol=2, fontsize=8.5)
+
+        ax2.set_xlabel("Time (s)")
+        ax2.set_ylabel("Cumulative Fuel Burned (g)")
+        ax2.grid(True, alpha=0.25)
+
+        plt.tight_layout()
+        slug = "500m" if "500 m" in sname else "2km"
+        out_png = f"{out_prefix}_{slug}.png"
+        fig.savefig(out_png, dpi=200, bbox_inches="tight")
+        plt.close(fig)
+        print(f"Saved trajectory plot to: {out_png}")
 
 def main():
     ap = argparse.ArgumentParser()
@@ -126,14 +211,18 @@ def main():
     ap.add_argument("--far_seeds", type=int, default=3)
     ap.add_argument("--ckpts", default=str(ROOT / "runs_orbitzoo" / "rl_ppo_seed*.pt"))
     ap.add_argument("--out", default=str(ROOT / "runs_orbitzoo" / "compare"))
+    ap.add_argument("--zubov_ckpt", default=str(ROOT / "zubov_surrogate.pt"))
     args = ap.parse_args()
     torch.set_num_threads(1)
 
-    ctrls = {"PD (Drew)": simulate.pd_controller}
-    for r_u, tag in [(0.3, "slow"), (1e-4, "fast")]:
+    ctrls = {"PD": simulate.pd_controller}
+    #for r_u, tag in [(0.3, "slow"), (1e-4, "fast")]:
+    for r_u, tag in [(0.3, "slow")]:
         koop, lqr = load_koopman(r_u)
+        pinn_pol, lqr_base = load_zubov_pinn(args.zubov_ckpt)
         ctrls[f"CWH-LQR ({tag})"] = wrap(f"cwh_lqr_{tag}", lqr)
         ctrls[f"Koopman-LQR ({tag})"] = wrap(f"koopman_lqr_{tag}", koop)
+        ctrls["LQR + PINN (Zubov)"] = wrap_zubov("lqr_pinn_zubov", pinn_pol)
     ckpts = sorted(glob.glob(args.ckpts))
     n_ppo = len(ckpts)
     for i, p in enumerate(ckpts):
@@ -163,7 +252,12 @@ def main():
         t = "n/a" if math.isnan(m["t_10m_s"]) else f"{m['t_10m_s']:.0f}"
         lines.append(f"| {s} | {c} | {m['final_err_m']:.2f} | {m['int_err_m_s']:.0f} | {m['fuel_g']:.2f} | {t} | {m['success']:.2f} |")
     Path(args.out + ".md").write_text("\n".join(lines) + "\n")
-    Path(args.out + ".json").write_text(json.dumps({f"{s} / {c}": r for (s, c), r in rows.items()}, indent=1))
+    json_rows = {
+        f"{s} / {c}": [{k: v for k, v in d.items() if not isinstance(v, np.ndarray)} for d in r]
+        for (s, c), r in rows.items()
+    }
+    Path(args.out + ".json").write_text(json.dumps(json_rows, indent=1))
+    plot_trajectories(rows, args.out, n_ppo)
     print("\n".join(lines))
 
 
